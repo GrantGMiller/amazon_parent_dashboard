@@ -12,7 +12,7 @@ import json
 import os
 import re
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Union
+from typing import Callable, Dict, List, Optional, Union
 
 import pytz
 import requests
@@ -60,26 +60,26 @@ def _parse_cookies(raw: Union[str, Dict[str, str]]) -> Dict[str, str]:
 class ParentDashboard:
     def __init__(
             self,
-            cookies: Optional[Union[str, Dict[str, str]]] = None,
+            get_cookies: Callable,
+            save_cookies: Callable[[dict], None],
             csrf_token: Optional[str] = None,  # this will be populated automatically on a failed request.
-            children: Optional[Dict[str, str]] = None,
             time_zone: str = "America/New_York",
     ):
         """
-        :param cookies: logged-in amazon.com cookies (dict, JSON string, or
-            "k=v; k=v" string). Falls back to $AMAZON_PARENTS_COOKIES.
-        :param csrf_token: optional x-amzn-csrf value. If omitted, uses
-            $AMAZON_PARENTS_CSRF_TOKEN or scrapes it from the home page.
-        :param children: mapping of child name -> directed ID
-            (e.g. {"Alex": "amzn1.account.AEZ5..."}). The IDs appear in the
-            request bodies in the browser network tab.
+        :param get_cookies: function to retrieve logged-in amazon.com cookies from where ever they are stored. Must include ft-panda-csrf-token
+        :param save_cookies: function to save logged-in amazon.com cookies to where ever they are stored.
         :param time_zone: IANA zone sent with bonus-time requests.
         """
-        raw = cookies or os.environ.get("AMAZON_PARENTS_COOKIES")
+
+        self._get_cookies = get_cookies
+        self._save_cookies = save_cookies
+
+        raw = get_cookies()
         if not raw:
             raise AuthError(
                 "No cookies. Pass cookies=... or set AMAZON_PARENTS_COOKIES."
             )
+
         self._session = requests.Session()
         self._session.headers.update(
             {
@@ -91,14 +91,16 @@ class ParentDashboard:
             }
         )
         self._session.cookies.update(_parse_cookies(raw))
-        self._csrf = csrf_token or os.environ.get("AMAZON_PARENTS_CSRF_TOKEN") or self._session.cookies.get(
+        self._csrf = self._session.cookies.get(
             "ft-panda-csrf-token", None)
+
         if self._csrf:
             self._session.cookies.set("ft-panda-csrf-token", self._csrf)
             self._session.cookies.set('x-amzn-csrf', self._csrf)
-        print('98 self._csrf', self._csrf)
+        else:
+            self._refresh_csrf()
 
-        self._children: Optional[Dict[str, str]] = dict(children) if children else None
+        self._children: Dict[str, str] = {}
         self._time_zone = time_zone
 
     # ------------------------------------------------------------------ http
@@ -123,8 +125,9 @@ class ParentDashboard:
         )
 
         if not match:
+            print('resp.text = ', response.text)
             raise ParentDashboardError(
-                "Could not find __PREFETCHED_HOUSEHOLD in the dashboard HTML."
+                "Could not find __PREFETCHED_HOUSEHOLD in the dashboard HTML." + response.text
             )
 
         # The JavaScript string contains escaped JSON. Decode the string
@@ -169,6 +172,8 @@ class ParentDashboard:
     def _request(self, method: str, path: str, *, params=None, body=None,
                  _retry: bool = True) -> requests.Response:
 
+        last_cookies = self._session.cookies.get_dict()
+
         resp = self._session.request(
             method,
             BASE_URL + path,
@@ -176,6 +181,11 @@ class ParentDashboard:
             json=body,
             headers={"x-amzn-csrf": self._csrf},
         )
+
+        if resp.ok:
+            if dict(resp.cookies.get_dict()) != last_cookies:
+                self._cookies = resp.cookies
+                self._save_cookies(resp.cookies.get_dict())
 
         if "signin" in resp.url:
             raise AuthError("Cookies are expired or invalid (redirected to sign-in).")
@@ -204,7 +214,7 @@ class ParentDashboard:
 
     def _load_children(self) -> Dict[str, str]:
         """Return child names mapped to their Amazon directed IDs."""
-        if self._children is None:
+        if not self._children:
             self.discover_child_directed_ids()
         return self._children
 
@@ -224,7 +234,7 @@ class ParentDashboard:
         '''
         return list(self._load_children())
 
-    def add_bonus_time(self, child_name: str, minutes: int) -> None:
+    def add_bonus_time(self, child_name: str, minutes: int) -> bool:
         '''
         Add bonus time to the child
 
@@ -240,6 +250,7 @@ class ParentDashboard:
 
         if minutes <= 0:
             raise ValueError("minutes must be positive")
+
         resp = self._request(
             "PUT",
             "/ajax/set-bonus-time",
@@ -336,8 +347,20 @@ class ParentDashboard:
 
 
 if __name__ == "__main__":
+    the_cookies = config.cookie_string
+
+    def get_cookies():
+        print('get_cookies() called')
+        return the_cookies
+
+    def save_cookies(cookies):
+        print('save_cookies() called. cookies=', cookies)
+        the_cookies = cookies
+
+
     pd = ParentDashboard(
-        cookies=config.cookie_string,
+        get_cookies=get_cookies,
+        save_cookies=save_cookies
     )
 
     all_chidren = pd.get_children()
