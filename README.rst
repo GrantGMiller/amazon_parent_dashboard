@@ -35,15 +35,16 @@ Requirements/Dependencies
 Authentication
 --------------
 
-The constructor accepts cookies in one of three formats:
+The constructor takes a ``get_cookies`` callback and a ``save_cookies``
+callback. The first returns cookies in one of these formats:
 
 #. A Python dictionary mapping cookie names to cookie values.
 #. A JSON string representing that dictionary.
 #. A cookie-header string containing semicolon-separated ``name=value`` pairs.
 
-You can pass cookies directly::
+For example, callbacks can read and update a cookie dictionary::
 
-    from parent_dashboard import ParentDashboard
+    from amazon_parent_dashboard import ParentDashboard
 
     cookies = {
         "session-id": "YOUR_SESSION_ID",
@@ -51,12 +52,29 @@ You can pass cookies directly::
         # Add the other cookies required by your current session.
     }
 
+    def get_cookies():
+        return cookies
+
+    def save_cookies(updated_cookies):
+        cookies.update(updated_cookies)
+
     dashboard = ParentDashboard(
-        cookies=cookies,
+        get_cookies=get_cookies,
+        save_cookies=save_cookies,
     )
 
 The example cookie names above are illustrative. Copy the required cookie
 pairs from your own authenticated browser session; the exact set may vary.
+
+If the homepage does not provide a CSRF token automatically, pass the current
+``x-amzn-csrf`` request-header value from your browser when constructing the
+client::
+
+    dashboard = ParentDashboard(
+        get_cookies=get_cookies,
+        save_cookies=save_cookies,
+        csrf_token="YOUR_X_AMZN_CSRF_VALUE",
+    )
 
 **Keep cookies secret.** Treat them like passwords: do not
 commit them to source control, include them in bug reports, or print them in
@@ -116,7 +134,8 @@ Time zone
 The constructor defaults to ``America/New_York``::
 
     dashboard = ParentDashboard(
-        cookies=cookies,
+        get_cookies=get_cookies,
+        save_cookies=save_cookies,
         time_zone="America/New_York",
     )
 
@@ -127,15 +146,23 @@ for your household.
 Constructor reference
 ---------------------
 
-``ParentDashboard(cookies=None, time_zone="America/New_York")``
+``ParentDashboard(get_cookies, save_cookies, time_zone="America/New_York",
+debug=False, csrf_token=None)``
 
-``cookies``
-    Cookie dictionary, JSON string, or semicolon-separated cookie-header
-    string. If omitted, the client reads ``AMAZON_PARENTS_COOKIES``. If neither
-    is set, construction raises ``AuthError``.
+``get_cookies``
+    Required callback returning a cookie dictionary, JSON string, or
+    semicolon-separated cookie-header string.
+
+``save_cookies``
+    Required callback for persisting cookies received from successful requests.
 
 ``time_zone``
     IANA time-zone string used for bonus-time requests and weekday selection.
+
+``csrf_token``
+    Optional CSRF token copied from the browser's ``x-amzn-csrf`` request
+    header. If omitted, the client attempts to obtain a token from the homepage
+    or the ``ft-panda-csrf-token`` cookie.
 
 Public methods
 --------------

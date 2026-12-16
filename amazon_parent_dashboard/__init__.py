@@ -30,7 +30,7 @@ _CSRF_PATTERNS = [
     re.compile(r'"x-amzn-csrf"\s*:\s*"([^"]+)"', re.I),
     re.compile(r'<meta[^>]+name=["\']x-amzn-csrf["\'][^>]+content=["\']([^"\']+)', re.I),
     re.compile(r'<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']+)', re.I),
-    re.compile(r'ft-panda-csrf-token=([^;\s,]+)', ) , # this is the one we want
+    re.compile(r'ft-panda-csrf-token=([^;\s,]+)', re.I),
 ]
 
 
@@ -63,11 +63,13 @@ class ParentDashboard:
             save_cookies: Callable[[dict], None],
             time_zone: str = "America/New_York",
             debug=False,
+            csrf_token: Optional[str] = None,
     ):
         """
-        :param get_cookies: function to retrieve logged-in amazon.com cookies from where ever they are stored. Must include ft-panda-csrf-token
+        :param get_cookies: function to retrieve logged-in amazon.com cookies.
         :param save_cookies: function to save logged-in amazon.com cookies to where ever they are stored.
         :param time_zone: IANA zone sent with bonus-time requests.
+        :param csrf_token: optional CSRF token copied from the browser's x-amzn-csrf request header.
         """
         self.debug = debug
         self._get_cookies = get_cookies
@@ -90,12 +92,10 @@ class ParentDashboard:
             }
         )
         self._session.cookies.update(_parse_cookies(raw))
-        self._csrf = self._session.cookies.get(
+        self._csrf = csrf_token or self._session.cookies.get(
             "ft-panda-csrf-token", None)
-        self.print('from cookies csrf=', self._csrf)
         if self._csrf:
-            self._session.cookies.set("ft-panda-csrf-token", self._csrf)
-            self._session.cookies.set('x-amzn-csrf', self._csrf)
+            self._set_csrf(self._csrf)
         else:
             self._refresh_csrf()
 
@@ -105,6 +105,12 @@ class ParentDashboard:
     def print(self, *a, **k):
         if self.debug:
             print(*a, **k)
+
+    def _set_csrf(self, csrf_token: str) -> None:
+        self._csrf = csrf_token
+        self._session.cookies.set("ft-panda-csrf-token", csrf_token)
+        self._session.cookies.set("x-amzn-csrf", csrf_token)
+
     # ------------------------------------------------------------------ http
 
     def discover_child_directed_ids(self) -> Dict[str, str]:
@@ -157,26 +163,36 @@ class ParentDashboard:
         self.print('refreshing csrf...')
         resp = self._session.get(BASE_URL + "/")
         if "signin" in resp.url:
-            self.print('resp.text = ', resp.text)
+            self.print("CSRF refresh redirected to sign-in.")
             raise AuthError("Cookies are expired or invalid (redirected to sign-in).")
+
+        for cookie_name in ("ft-panda-csrf-token", "x-amzn-csrf"):
+            csrf_token = resp.cookies.get(cookie_name)
+            if csrf_token:
+                self._set_csrf(csrf_token)
+                return
 
         for pattern in _CSRF_PATTERNS:
             m = pattern.search(str(resp.headers))
             if m:
-                self._csrf = m.group(1)
-                self._session.cookies.set("ft-panda-csrf-token", self._csrf)
+                self._set_csrf(m.group(1))
                 return
-        # self.print('resp.text = ', resp.text)
-        for key, value in resp.headers.items():
-            self.print('resp header', key, '=', value)
 
-        for key, value in self._session.cookies.items():
-            self.print('session cookie', key, '=', value)
+            m2 = pattern.search(resp.text)
+            if m2:
+                self._set_csrf(m2.group(1))
+                return
+
+        self.print(
+            "CSRF token not found in homepage response:",
+            resp.status_code,
+            resp.headers.get("Content-Type", "unknown content type"),
+        )
 
         raise AuthError(
-            "Couldn't find the CSRF token in the home page. Copy the "
-            "'x-amzn-csrf' request header from your browser and pass "
-            "csrf_token=... instead."
+            "Couldn't find the CSRF token in the home page. Pass "
+            "csrf_token=... using the value of the 'x-amzn-csrf' request "
+            "header from your browser."
         )
 
     def _request(self, method: str, path: str, *, params=None, body=None,
@@ -361,12 +377,10 @@ if __name__ == "__main__":
     def get_cookies():
         global the_cookies
         the_cookies = _parse_cookies(config.cookie_string)
-        print('get_cookies() called, return', the_cookies)
         return the_cookies
 
     def save_cookies(cookies):
         global the_cookies
-        print('save_cookies() called. cookies=', cookies)
         the_cookies.update(cookies)
 
 
