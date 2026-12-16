@@ -9,7 +9,6 @@ Built from a browser HAR capture. Endpoints confirmed by the HAR:
 """
 
 import json
-import os
 import re
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Union
@@ -62,7 +61,6 @@ class ParentDashboard:
             self,
             get_cookies: Callable,
             save_cookies: Callable[[dict], None],
-            csrf_token: Optional[str] = None,  # this will be populated automatically on a failed request.
             time_zone: str = "America/New_York",
     ):
         """
@@ -152,8 +150,10 @@ class ParentDashboard:
         return children
 
     def _refresh_csrf(self) -> None:
+        print('refreshing csrf...')
         resp = self._session.get(BASE_URL + "/")
         if "signin" in resp.url:
+            # print('resp.text = ', resp.text)
             raise AuthError("Cookies are expired or invalid (redirected to sign-in).")
 
         for pattern in _CSRF_PATTERNS:
@@ -162,6 +162,9 @@ class ParentDashboard:
                 self._csrf = m.group(1)
                 self._session.cookies.set("ft-panda-csrf-token", self._csrf)
                 return
+        # print('resp.text = ', resp.text)
+        # for key, value in resp.headers.items():
+            # print('header', key, '=', value)
 
         raise AuthError(
             "Couldn't find the CSRF token in the home page. Copy the "
@@ -375,3 +378,6 @@ if __name__ == "__main__":
 
     max_time = pd.get_max_screentime(child_name)
     print(f'Max time for {child_name} is {max_time}')
+
+    res = pd.add_bonus_time(child_name, 1)
+    print('add time result=', res)
