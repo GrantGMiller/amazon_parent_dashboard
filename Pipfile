@@ -5,9 +5,9 @@ name = "pypi"
 
 [packages]
 requests = "*"
-pytz = "*"
 build = "*"
 twine = "*"
+pytz = "*"
 
 [dev-packages]
 

@@ -30,7 +30,7 @@ _CSRF_PATTERNS = [
     re.compile(r'"x-amzn-csrf"\s*:\s*"([^"]+)"', re.I),
     re.compile(r'<meta[^>]+name=["\']x-amzn-csrf["\'][^>]+content=["\']([^"\']+)', re.I),
     re.compile(r'<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']+)', re.I),
-    re.compile(r'ft-panda-csrf-token=([^;\s,]+)', )  # this is the one we want
+    re.compile(r'ft-panda-csrf-token=([^;\s,]+)', ) , # this is the one we want
 ]
 
 
@@ -62,20 +62,21 @@ class ParentDashboard:
             get_cookies: Callable,
             save_cookies: Callable[[dict], None],
             time_zone: str = "America/New_York",
+            debug=False,
     ):
         """
         :param get_cookies: function to retrieve logged-in amazon.com cookies from where ever they are stored. Must include ft-panda-csrf-token
         :param save_cookies: function to save logged-in amazon.com cookies to where ever they are stored.
         :param time_zone: IANA zone sent with bonus-time requests.
         """
-
+        self.debug = debug
         self._get_cookies = get_cookies
         self._save_cookies = save_cookies
 
         raw = get_cookies()
         if not raw:
             raise AuthError(
-                "No cookies. Pass cookies=... or set AMAZON_PARENTS_COOKIES."
+                "No cookies."
             )
 
         self._session = requests.Session()
@@ -91,7 +92,7 @@ class ParentDashboard:
         self._session.cookies.update(_parse_cookies(raw))
         self._csrf = self._session.cookies.get(
             "ft-panda-csrf-token", None)
-
+        self.print('from cookies csrf=', self._csrf)
         if self._csrf:
             self._session.cookies.set("ft-panda-csrf-token", self._csrf)
             self._session.cookies.set('x-amzn-csrf', self._csrf)
@@ -101,6 +102,9 @@ class ParentDashboard:
         self._children: Dict[str, str] = {}
         self._time_zone = time_zone
 
+    def print(self, *a, **k):
+        if self.debug:
+            print(*a, **k)
     # ------------------------------------------------------------------ http
 
     def discover_child_directed_ids(self) -> Dict[str, str]:
@@ -123,7 +127,7 @@ class ParentDashboard:
         )
 
         if not match:
-            print('resp.text = ', response.text)
+            self.print('resp.text = ', response.text)
             raise ParentDashboardError(
                 "Could not find __PREFETCHED_HOUSEHOLD in the dashboard HTML." + response.text
             )
@@ -150,10 +154,10 @@ class ParentDashboard:
         return children
 
     def _refresh_csrf(self) -> None:
-        print('refreshing csrf...')
+        self.print('refreshing csrf...')
         resp = self._session.get(BASE_URL + "/")
         if "signin" in resp.url:
-            # print('resp.text = ', resp.text)
+            self.print('resp.text = ', resp.text)
             raise AuthError("Cookies are expired or invalid (redirected to sign-in).")
 
         for pattern in _CSRF_PATTERNS:
@@ -162,9 +166,12 @@ class ParentDashboard:
                 self._csrf = m.group(1)
                 self._session.cookies.set("ft-panda-csrf-token", self._csrf)
                 return
-        # print('resp.text = ', resp.text)
-        # for key, value in resp.headers.items():
-            # print('header', key, '=', value)
+        # self.print('resp.text = ', resp.text)
+        for key, value in resp.headers.items():
+            self.print('resp header', key, '=', value)
+
+        for key, value in self._session.cookies.items():
+            self.print('session cookie', key, '=', value)
 
         raise AuthError(
             "Couldn't find the CSRF token in the home page. Copy the "
@@ -350,20 +357,23 @@ class ParentDashboard:
 
 
 if __name__ == "__main__":
-    the_cookies = config.cookie_string
 
     def get_cookies():
-        print('get_cookies() called')
+        global the_cookies
+        the_cookies = _parse_cookies(config.cookie_string)
+        print('get_cookies() called, return', the_cookies)
         return the_cookies
 
     def save_cookies(cookies):
+        global the_cookies
         print('save_cookies() called. cookies=', cookies)
-        the_cookies = cookies
+        the_cookies.update(cookies)
 
 
     pd = ParentDashboard(
         get_cookies=get_cookies,
-        save_cookies=save_cookies
+        save_cookies=save_cookies,
+        debug=True,
     )
 
     all_chidren = pd.get_children()
