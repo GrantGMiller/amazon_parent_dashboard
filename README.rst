@@ -22,7 +22,11 @@ The client currently supports:
 
 Authentication requires you to copy cookies from an already authenticated Amazon session. This
 module does not implement an OAuth flow or guarantee automatic renewal of an
-expired session.
+expired session. When a CSRF token is missing, the client tries to obtain one
+from the dashboard automatically. If Amazon rejects a request with HTTP 401 or
+403, it refreshes the token and retries once only when it receives a different
+token. If Amazon returns the signed-out page, the login cookies must be
+refreshed from the browser; a CSRF token cannot renew an expired login.
 
 Requirements/Dependencies
 -------------------------
@@ -66,9 +70,9 @@ For example, callbacks can read and update a cookie dictionary::
 The example cookie names above are illustrative. Copy the required cookie
 pairs from your own authenticated browser session; the exact set may vary.
 
-If the homepage does not provide a CSRF token automatically, pass the current
-``x-amzn-csrf`` request-header value from your browser when constructing the
-client::
+If automatic token retrieval fails despite valid login cookies, you can pass
+the current ``x-amzn-csrf`` request-header value from your browser when
+constructing the client::
 
     dashboard = ParentDashboard(
         get_cookies=get_cookies,

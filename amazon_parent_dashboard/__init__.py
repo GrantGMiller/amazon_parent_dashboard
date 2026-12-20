@@ -170,27 +170,37 @@ class ParentDashboard:
             csrf_token = resp.cookies.get(cookie_name)
             if csrf_token:
                 self._set_csrf(csrf_token)
+                self._save_cookies(self._session.cookies.get_dict())
                 return
 
         for pattern in _CSRF_PATTERNS:
             m = pattern.search(str(resp.headers))
             if m:
                 self._set_csrf(m.group(1))
+                self._save_cookies(self._session.cookies.get_dict())
                 return
 
             m2 = pattern.search(resp.text)
             if m2:
                 self._set_csrf(m2.group(1))
+                self._save_cookies(self._session.cookies.get_dict())
                 return
-
+        self.print('resp.text=', resp.text)
         self.print(
             "CSRF token not found in homepage response:",
             resp.status_code,
             resp.headers.get("Content-Type", "unknown content type"),
         )
 
+        if re.search(r"\bsign\s*in\b", resp.text, re.I):
+            raise AuthError(
+                "Amazon returned the signed-out Parent Dashboard page. "
+                "Refresh the Amazon cookies before retrying."
+            )
+
         raise AuthError(
-            "Couldn't find the CSRF token in the home page. Pass "
+            "Couldn't find the CSRF token in the home page. Refresh the "
+            "Amazon cookies or pass "
             "csrf_token=... using the value of the 'x-amzn-csrf' request "
             "header from your browser."
         )
@@ -209,15 +219,13 @@ class ParentDashboard:
         )
 
         if resp.ok:
-            if dict(resp.cookies.get_dict()) != last_cookies:
-                self._cookies = resp.cookies
-                self._save_cookies(resp.cookies.get_dict())
+            current_cookies = self._session.cookies.get_dict()
+            if current_cookies != last_cookies:
+                self._save_cookies(current_cookies)
 
         if "signin" in resp.url:
             raise AuthError("Cookies are expired or invalid (redirected to sign-in).")
-        if resp.status_code in (401, 403) and _retry and method.upper() in {
-            "GET", "HEAD", "OPTIONS"
-        }:
+        if resp.status_code in (401, 403) and _retry:
             previous_csrf = self._csrf
             try:
                 self._refresh_csrf()
