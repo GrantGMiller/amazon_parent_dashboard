@@ -77,7 +77,6 @@ constructing the client::
     dashboard = ParentDashboard(
         get_cookies=get_cookies,
         save_cookies=save_cookies,
-        csrf_token="YOUR_X_AMZN_CSRF_VALUE",
     )
 
 **Keep cookies secret.** Treat them like passwords: do not
@@ -151,7 +150,7 @@ Constructor reference
 ---------------------
 
 ``ParentDashboard(get_cookies, save_cookies, time_zone="America/New_York",
-debug=False, csrf_token=None)``
+debug=False)``
 
 ``get_cookies``
     Required callback returning a cookie dictionary, JSON string, or
@@ -163,10 +162,6 @@ debug=False, csrf_token=None)``
 ``time_zone``
     IANA time-zone string used for bonus-time requests and weekday selection.
 
-``csrf_token``
-    Optional CSRF token copied from the browser's ``x-amzn-csrf`` request
-    header. If omitted, the client attempts to obtain a token from the homepage
-    or the ``ft-panda-csrf-token`` cookie.
 
 Public methods
 --------------
@@ -216,16 +211,20 @@ Running the module directly
 ---------------------------
 
 The module's ``__main__`` example expects a local ``config`` module containing
-at least these attributes::
+these attributes::
 
     cookie_string
-    child_name_id_map
     child_name
 
-It also expects a ``helper`` module with a ``get_cookie_dict`` function.
-The example reads the selected child's maximum screen-time limit. Adapt these
-names to your own configuration, and do not commit real authentication
-credentials to a repository.
+The example reads the selected child's maximum
+screen-time limit and then makes bonus-time requests. Adapt it to your own
+configuration, and do not commit real authentication credentials to the
+repository.
+
+If ``config.py`` defines a ``save_cookies(cookies)`` callback, the direct
+example passes it cookie updates received from Amazon. Without that callback,
+updates are retained only for the current process; cookies such as
+``session-token`` may rotate after a successful request.
 
 Automation and server deployment
 --------------------------------

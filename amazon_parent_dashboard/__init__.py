@@ -20,17 +20,19 @@ import config
 
 BASE_URL = "https://parents.amazon.com"
 USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36"
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:162.0) "
+    "Gecko/20100101 Firefox/162.0"
 )
 
 # Best-effort guesses for where the page embeds the CSRF token. Unverified.
 _CSRF_PATTERNS = [
     re.compile(r'"csrfToken"\s*:\s*"([^"]+)"'),
     re.compile(r'"x-amzn-csrf"\s*:\s*"([^"]+)"', re.I),
-    re.compile(r'<meta[^>]+name=["\']x-amzn-csrf["\'][^>]+content=["\']([^"\']+)', re.I),
+    re.compile(
+        r'<meta[^>]+name=["\']x-amzn-csrf["\'][^>]+content=["\']([^"\']+)', re.I
+    ),
     re.compile(r'<meta[^>]+name=["\']csrf-token["\'][^>]+content=["\']([^"\']+)', re.I),
-    re.compile(r'ft-panda-csrf-token=([^;\s,]+)', re.I),
+    re.compile(r"ft-panda-csrf-token=([^;\s,]+)", re.I),
 ]
 
 
@@ -63,13 +65,11 @@ class ParentDashboard:
             save_cookies: Callable[[dict], None],
             time_zone: str = "America/New_York",
             debug=False,
-            csrf_token: Optional[str] = None,
     ):
         """
         :param get_cookies: function to retrieve logged-in amazon.com cookies.
         :param save_cookies: function to save logged-in amazon.com cookies to where ever they are stored.
         :param time_zone: IANA zone sent with bonus-time requests.
-        :param csrf_token: optional CSRF token copied from the browser's x-amzn-csrf request header.
         """
         self.debug = debug
         self._get_cookies = get_cookies
@@ -77,23 +77,20 @@ class ParentDashboard:
 
         raw = get_cookies()
         if not raw:
-            raise AuthError(
-                "No cookies."
-            )
+            raise AuthError("No cookies.")
 
         self._session = requests.Session()
         self._session.headers.update(
             {
                 "user-agent": USER_AGENT,
                 "accept": "application/json, text/plain, */*",
+                "accept-language": "en-US,en;q=0.9",
                 "origin": BASE_URL,
                 "referer": BASE_URL + "/",
-
             }
         )
         self._session.cookies.update(_parse_cookies(raw))
-        self._csrf = csrf_token or self._session.cookies.get(
-            "ft-panda-csrf-token", None)
+        self._csrf = self._session.cookies.get("ft-panda-csrf-token", None)
         if self._csrf:
             self._set_csrf(self._csrf)
         else:
@@ -109,7 +106,13 @@ class ParentDashboard:
     def _set_csrf(self, csrf_token: str) -> None:
         self._csrf = csrf_token
         self._session.cookies.set("ft-panda-csrf-token", csrf_token)
-        self._session.cookies.set("x-amzn-csrf", csrf_token)
+
+    def _save_cookie_changes(self, previous_cookies: Dict[str, str]) -> bool:
+        current_cookies = self._session.cookies.get_dict()
+        if current_cookies == previous_cookies:
+            return False
+        self._save_cookies(current_cookies)
+        return True
 
     # ------------------------------------------------------------------ http
 
@@ -117,7 +120,7 @@ class ParentDashboard:
         """Discover child names and directed IDs from the dashboard HTML."""
 
         response = self._request(
-            method='get',
+            method="get",
             path=f"/",
         )
         response.raise_for_status()
@@ -133,9 +136,10 @@ class ParentDashboard:
         )
 
         if not match:
-            self.print('resp.text = ', response.text)
+            self.print("resp.text = ", response.text)
             raise ParentDashboardError(
-                "Could not find __PREFETCHED_HOUSEHOLD in the dashboard HTML." + response.text
+                "Could not find __PREFETCHED_HOUSEHOLD in the dashboard HTML."
+                + response.text
             )
 
         # The JavaScript string contains escaped JSON. Decode the string
@@ -152,40 +156,42 @@ class ParentDashboard:
         }
 
         if not children:
-            raise ParentDashboardError(
-                "No children were found in the household data."
-            )
+            raise ParentDashboardError("No children were found in the household data.")
 
         self._children = children
         return children
 
     def _refresh_csrf(self) -> None:
-        self.print('refreshing csrf...')
+        self.print("refreshing csrf...")
+        previous_cookies = self._session.cookies.get_dict()
         resp = self._session.get(BASE_URL + "/")
-        if "signin" in resp.url:
+        if "signin" in resp.url.lower():
             self.print("CSRF refresh redirected to sign-in.")
-            raise AuthError("Cookies are expired or invalid (redirected to sign-in).")
+            safe_url = resp.url.split("?", 1)[0]
+            raise AuthError(
+                "Cookies are expired or invalid (redirected to sign-in). "
+                f"resp.code={resp.status_code}, resp.url={safe_url}"
+            )
 
         for cookie_name in ("ft-panda-csrf-token", "x-amzn-csrf"):
             csrf_token = resp.cookies.get(cookie_name)
             if csrf_token:
                 self._set_csrf(csrf_token)
-                self._save_cookies(self._session.cookies.get_dict())
+                self._save_cookie_changes(previous_cookies)
                 return
 
         for pattern in _CSRF_PATTERNS:
             m = pattern.search(str(resp.headers))
             if m:
                 self._set_csrf(m.group(1))
-                self._save_cookies(self._session.cookies.get_dict())
+                self._save_cookie_changes(previous_cookies)
                 return
 
             m2 = pattern.search(resp.text)
             if m2:
                 self._set_csrf(m2.group(1))
-                self._save_cookies(self._session.cookies.get_dict())
+                self._save_cookie_changes(previous_cookies)
                 return
-        self.print('resp.text=', resp.text)
         self.print(
             "CSRF token not found in homepage response:",
             resp.status_code,
@@ -198,6 +204,7 @@ class ParentDashboard:
                 "Refresh the Amazon cookies before retrying."
             )
 
+        self._save_cookie_changes(previous_cookies)
         raise AuthError(
             "Couldn't find the CSRF token in the home page. Refresh the "
             "Amazon cookies or pass "
@@ -205,36 +212,64 @@ class ParentDashboard:
             "header from your browser."
         )
 
-    def _request(self, method: str, path: str, *, params=None, body=None,
-                 _retry: bool = True) -> requests.Response:
+    def _request(
+            self, method: str, path: str, *, params=None, body=None, _retry: bool = True
+    ) -> requests.Response:
 
         last_cookies = self._session.cookies.get_dict()
+        headers = {"x-amzn-csrf": self._csrf}
+        if path.startswith("/ajax/"):
+            headers.update(
+                {
+                    "sec-fetch-dest": "empty",
+                    "sec-fetch-mode": "cors",
+                    "sec-fetch-site": "same-origin",
+                }
+            )
+        if body is not None:
+            headers["content-type"] = "application/json;charset=utf-8"
 
         resp = self._session.request(
             method,
             BASE_URL + path,
             params=params,
             json=body,
-            headers={"x-amzn-csrf": self._csrf},
+            headers=headers,
         )
 
-        if resp.ok:
-            current_cookies = self._session.cookies.get_dict()
-            if current_cookies != last_cookies:
-                self._save_cookies(current_cookies)
-
-        if "signin" in resp.url:
+        if "signin" in resp.url.lower():
             raise AuthError("Cookies are expired or invalid (redirected to sign-in).")
+
+        response_cookies_changed = self._save_cookie_changes(last_cookies)
+
         if resp.status_code in (401, 403) and _retry:
             previous_csrf = self._csrf
+            if response_cookies_changed:
+                csrf_cookie = self._session.cookies.get(
+                    "ft-panda-csrf-token"
+                ) or self._session.cookies.get("x-amzn-csrf")
+                if csrf_cookie and csrf_cookie != previous_csrf:
+                    self._set_csrf(csrf_cookie)
+                return self._request(
+                    method, path, params=params, body=body, _retry=False
+                )
+
+            previous_cookies = self._session.cookies.get_dict()
             try:
                 self._refresh_csrf()
             except AuthError as exc:
+                if self._session.cookies.get_dict() != previous_cookies:
+                    return self._request(
+                        method, path, params=params, body=body, _retry=False
+                    )
                 raise AuthError(
                     f"{method} {path} -> {resp.status_code}; "
                     f"CSRF refresh failed: {exc}; response: {resp.text[:200]}"
                 ) from exc
-            if self._csrf != previous_csrf:
+            if (
+                    self._csrf != previous_csrf
+                    or self._session.cookies.get_dict() != previous_cookies
+            ):
                 return self._request(
                     method, path, params=params, body=body, _retry=False
                 )
@@ -262,14 +297,14 @@ class ParentDashboard:
     # ------------------------------------------------------------ public API
 
     def get_children(self) -> List[str]:
-        '''
+        """
         Return the names of the children
         :return:
-        '''
+        """
         return list(self._load_children())
 
     def add_bonus_time(self, child_name: str, minutes: int) -> bool:
-        '''
+        """
         Add bonus time to the child
 
         Note: the endpoint is "set-bonus-time" and the UI row is labelled
@@ -278,7 +313,8 @@ class ParentDashboard:
         :param child_name:
         :param minutes:
         :return: bool response.ok
-        '''
+        """
+        self.print('add_bonus_time', child_name, minutes)
         if not self._csrf:
             self._refresh_csrf()
 
@@ -292,7 +328,8 @@ class ParentDashboard:
                 "childDirectedId": self._child_id(child_name),
                 "currentTime": datetime.now(timezone.utc).strftime(
                     "%Y-%m-%dT%H:%M:%S.%f"
-                )[:-3] + "Z",
+                )[:-3]
+                               + "Z",
                 "currentTimeZone": self._time_zone,
                 "bonusTimeConfigurationType": "Duration",
                 "bonusTimeDurationInMinutes": int(minutes),
@@ -310,7 +347,7 @@ class ParentDashboard:
         return resp.json()
 
     def get_max_screentime(self, child_name: str) -> Optional[int]:
-        '''
+        """
         Get today's screentime limit in minutes, or None if the child has no
         time limit enabled for today.
 
@@ -320,13 +357,23 @@ class ParentDashboard:
         "contentTimeLimits": {...}}, ...}, ...]}
         :param child_name:
         :return:
-        '''
+        """
         data = self.get_time_limits(child_name)
-        weekday = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
-                   "Saturday", "Sunday"][datetime.now(pytz.timezone(self._time_zone)).weekday()]
+        weekday = [
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
+        ][datetime.now(pytz.timezone(self._time_zone)).weekday()]
         day = next(
-            (p for p in data.get("periodConfigurations", [])
-             if p.get("type") == "DayOfWeek" and p.get("name") == weekday),
+            (
+                p
+                for p in data.get("periodConfigurations", [])
+                if p.get("type") == "DayOfWeek" and p.get("name") == weekday
+            ),
             None,
         )
         if day is None:
@@ -344,7 +391,7 @@ class ParentDashboard:
         return total_minutes
 
     def pause_devices(self, child_name: str, minutes: int) -> None:
-        '''
+        """
         Pause/lock the devices for the child
 
         The HAR only shows 60 minutes (the UI picks from a dropdown); other
@@ -352,7 +399,7 @@ class ParentDashboard:
         :param child_name:
         :param minutes:
         :return:
-        '''
+        """
         if minutes <= 0:
             raise ValueError("minutes must be positive")
         self._request(
@@ -365,11 +412,11 @@ class ParentDashboard:
         )
 
     def resume_devices(self, child_name: str):
-        '''
+        """
         Resume/unlock the devices for the child
         :param child_name:
         :return:
-        '''
+        """
         self._request(
             "POST",
             "/ajax/set-offscreen-time",
@@ -387,9 +434,13 @@ if __name__ == "__main__":
         the_cookies = _parse_cookies(config.cookie_string)
         return the_cookies
 
+
     def save_cookies(cookies):
         global the_cookies
         the_cookies.update(cookies)
+        persist_cookies = getattr(config, "save_cookies", None)
+        if callable(persist_cookies):
+            persist_cookies(dict(the_cookies))
 
 
     pd = ParentDashboard(
@@ -399,17 +450,16 @@ if __name__ == "__main__":
     )
 
     all_chidren = pd.get_children()
-    print('all_children:', all_chidren)
+    print("all_children:", all_chidren)
 
     child_name = config.child_name
     max_time = pd.get_max_screentime(child_name)
-    print(f'Max time for {child_name} is {max_time}')
+    print(f"Max time for {child_name} is {max_time}")
 
-    is_success = pd.add_bonus_time(child_name, 15)
-    print(f'{"successfully" if is_success else "failed"} added bonus time to {child_name}')
+    is_success = pd.add_bonus_time(child_name, 1)
+    print(
+        f'{"successfully" if is_success else "failed"} added bonus time to {child_name}'
+    )
 
     max_time = pd.get_max_screentime(child_name)
-    print(f'Max time for {child_name} is {max_time}')
-
-    res = pd.add_bonus_time(child_name, 1)
-    print('add time result=', res)
+    print(f"Max time for {child_name} is {max_time}")
