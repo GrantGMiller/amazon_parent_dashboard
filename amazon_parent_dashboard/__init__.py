@@ -12,6 +12,7 @@ import json
 import re
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Union
+from urllib.parse import urlencode
 
 import pytz
 import requests
@@ -19,6 +20,18 @@ import requests
 import config
 
 BASE_URL = "https://parents.amazon.com"
+AMAZON_LOGIN_URL = "https://www.amazon.com/ap/signin?" + urlencode(
+    {
+        "openid.pape.max_auth_age": "3601",
+        "openid.return_to": BASE_URL + "/?ref_=ldp_pd_intro_0_0_1",
+        "openid.identity": "http://specs.openid.net/auth/2.0/identifier_select",
+        "openid.assoc_handle": "amzn_parentdashboard_desktop_na",
+        "openid.mode": "checkid_setup",
+        "language": "en_US",
+        "openid.claimed_id": "http://specs.openid.net/auth/2.0/identifier_select",
+        "openid.ns": "http://specs.openid.net/auth/2.0",
+    }
+)
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:162.0) "
     "Gecko/20100101 Firefox/162.0"
@@ -61,23 +74,36 @@ def _parse_cookies(raw: Union[str, Dict[str, str]]) -> Dict[str, str]:
 class ParentDashboard:
     def __init__(
             self,
-            get_cookies: Callable,
-            save_cookies: Callable[[dict], None],
+            get_cookies: Optional[Callable] = None,
+            save_cookies: Optional[Callable[[dict], None]] = None,
             time_zone: str = "America/New_York",
             debug=False,
+            csrf_token: Optional[str] = None,
+            username: Optional[str] = None,
+            password: Optional[str] = None,
     ):
         """
         :param get_cookies: function to retrieve logged-in amazon.com cookies.
         :param save_cookies: function to save logged-in amazon.com cookies to where ever they are stored.
         :param time_zone: IANA zone sent with bonus-time requests.
+        :param csrf_token: optional x-amzn-csrf value copied from an authenticated browser session.
+        :param username: optional Amazon account username; used for browser login if cookies are missing or expired.
+        :param password: optional Amazon account password; used for browser login if cookies are missing or expired.
         """
+        if (username is None) != (password is None):
+            raise ValueError("username and password must be provided together")
+        if username is not None and (not username or not password):
+            raise ValueError("username and password must not be empty")
+
         self.debug = debug
         self._get_cookies = get_cookies
         self._save_cookies = save_cookies
+        self._username = username
+        self._password = password
 
-        raw = get_cookies()
-        if not raw:
-            raise AuthError("No cookies.")
+        raw = get_cookies() if get_cookies is not None else None
+        if not raw and username is None:
+            raise AuthError("No cookies or Amazon username/password.")
 
         self._session = requests.Session()
         self._session.headers.update(
@@ -89,12 +115,25 @@ class ParentDashboard:
                 "referer": BASE_URL + "/",
             }
         )
-        self._session.cookies.update(_parse_cookies(raw))
-        self._csrf = self._session.cookies.get("ft-panda-csrf-token", None)
-        if self._csrf:
-            self._set_csrf(self._csrf)
+        if raw:
+            self._session.cookies.update(_parse_cookies(raw))
+
+        self._csrf = None
+        if raw and csrf_token:
+            self._set_csrf(csrf_token)
+        elif raw and self._session.cookies.get("ft-panda-csrf-token"):
+            self._csrf = self._session.cookies.get("ft-panda-csrf-token")
+        elif raw:
+            try:
+                self._refresh_csrf()
+            except AuthError:
+                if username is None:
+                    raise
+                self._login_with_browser()
         else:
-            self._refresh_csrf()
+            self._login_with_browser()
+            if not self._csrf:
+                self._refresh_csrf()
 
         self._children: Dict[str, str] = {}
         self._time_zone = time_zone
@@ -111,8 +150,120 @@ class ParentDashboard:
         current_cookies = self._session.cookies.get_dict()
         if current_cookies == previous_cookies:
             return False
-        self._save_cookies(current_cookies)
+        if self._save_cookies is not None:
+            self._save_cookies(current_cookies)
         return True
+
+    def _login_with_browser(self) -> None:
+        username = self._username
+        password = self._password
+        if username is None or password is None:
+            raise AuthError("Browser login requires both username and password.")
+
+        try:
+            from playwright.sync_api import \
+                TimeoutError as PlaywrightTimeoutError  # pyright: ignore[reportMissingImports]
+            from playwright.sync_api import sync_playwright  # pyright: ignore[reportMissingImports]
+        except ImportError as exc:
+            raise AuthError(
+                "Browser login requires the optional Playwright dependency. "
+                "Install amazon-parent-dashboard[browser] and run "
+                "'playwright install chromium'."
+            ) from exc
+
+        previous_cookies = self._session.cookies.get_dict()
+        try:
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(headless=False)
+                try:
+                    context = browser.new_context()
+                    page = context.new_page()
+                    page.goto(AMAZON_LOGIN_URL, wait_until="domcontentloaded")
+
+                    visible_auth_field = page.locator(
+                        "input#ap_email:visible, input[name='email']:visible, "
+                        "input[type='email']:visible, input#ap_password:visible, "
+                        "input[name='password']:visible, input[type='password']:visible"
+                    ).first
+                    try:
+                        visible_auth_field.wait_for(
+                            state="visible",
+                            timeout=120000,
+                        )
+                    except PlaywrightTimeoutError as exc:
+                        sign_in_page = page.url.split("?", 1)[0]
+                        raise AuthError(
+                            "Amazon did not present a recognizable email or "
+                            "password field. Check the visible browser for a "
+                            "security prompt or an updated sign-in page. "
+                            f"Current page: {sign_in_page}"
+                        ) from exc
+
+                    email_input = page.locator(
+                        "input#ap_email, input[name='email'], input[type='email']"
+                    ).first
+                    if email_input.count() and email_input.is_visible():
+                        email_input.fill(username)
+
+                    password_input = page.locator(
+                        "input#ap_password, input[name='password'], "
+                        "input[type='password']"
+                    ).first
+                    if not password_input.count() or not password_input.is_visible():
+                        continue_button = page.locator(
+                            "input#continue, button#continue, "
+                            "input[type='submit'], button[type='submit']"
+                        ).first
+                        if not continue_button.count():
+                            raise AuthError(
+                                "Amazon's sign-in page did not show an email "
+                                "continue control."
+                            )
+                        continue_button.click()
+                        password_input.wait_for(state="visible", timeout=120000)
+
+                    password_input.fill(password)
+                    submit_button = page.locator(
+                        "input#signInSubmit, button#signInSubmit, "
+                        "input[type='submit'], button[type='submit']"
+                    ).first
+                    if submit_button.count() and submit_button.is_visible():
+                        submit_button.click()
+                    else:
+                        password_input.press("Enter")
+
+                    page.wait_for_url(
+                        lambda url: url.startswith(BASE_URL),
+                        timeout=120000,
+                    )
+                    page.goto(BASE_URL + "/", wait_until="domcontentloaded")
+                    if "signin" in page.url.lower():
+                        raise AuthError(
+                            "Amazon did not complete sign-in. Check the visible "
+                            "browser for a login error or challenge."
+                        )
+
+                    for cookie in context.cookies():
+                        domain = cookie["domain"].lstrip(".")
+                        if domain == "amazon.com" or domain.endswith(".amazon.com"):
+                            self._session.cookies.set(
+                                cookie["name"],
+                                cookie["value"],
+                                domain=cookie["domain"],
+                                path=cookie["path"],
+                            )
+                finally:
+                    browser.close()
+        except PlaywrightTimeoutError as exc:
+            raise AuthError(
+                "Amazon did not finish the sign-in flow. Complete any MFA or "
+                "CAPTCHA challenge in the visible browser and retry."
+            ) from exc
+
+        self._csrf = self._session.cookies.get("ft-panda-csrf-token")
+        self._save_cookie_changes(previous_cookies)
+        if not self._csrf:
+            self._refresh_csrf()
 
     # ------------------------------------------------------------------ http
 
@@ -164,10 +315,15 @@ class ParentDashboard:
     def _refresh_csrf(self) -> None:
         self.print("refreshing csrf...")
         previous_cookies = self._session.cookies.get_dict()
-        resp = self._session.get(BASE_URL + "/")
-        if "signin" in resp.url.lower():
+        resp = self._session.get(BASE_URL + "/", allow_redirects=False)
+        self.print('resp.url=', resp.url)
+        self.print('resp.status_code=', getattr(resp, "status_code", None))
+        self.print('resp.reason=', getattr(resp, "reason", None))
+        self.print('resp.cookies.keys()=', getattr(resp.cookies, "keys", lambda: [])())
+        location = getattr(resp, "headers", {}).get("Location", "")
+        if "signin" in resp.url.lower() or "signin" in location.lower():
             self.print("CSRF refresh redirected to sign-in.")
-            safe_url = resp.url.split("?", 1)[0]
+            safe_url = (resp.url if "signin" in resp.url.lower() else location).split("?", 1)[0]
             raise AuthError(
                 "Cookies are expired or invalid (redirected to sign-in). "
                 f"resp.code={resp.status_code}, resp.url={safe_url}"
@@ -238,6 +394,11 @@ class ParentDashboard:
         )
 
         if "signin" in resp.url.lower():
+            if self._username is not None and _retry:
+                self._login_with_browser()
+                return self._request(
+                    method, path, params=params, body=body, _retry=False
+                )
             raise AuthError("Cookies are expired or invalid (redirected to sign-in).")
 
         response_cookies_changed = self._save_cookie_changes(last_cookies)
@@ -258,6 +419,11 @@ class ParentDashboard:
             try:
                 self._refresh_csrf()
             except AuthError as exc:
+                if self._username is not None:
+                    self._login_with_browser()
+                    return self._request(
+                        method, path, params=params, body=body, _retry=False
+                    )
                 if self._session.cookies.get_dict() != previous_cookies:
                     return self._request(
                         method, path, params=params, body=body, _retry=False
@@ -428,25 +594,33 @@ class ParentDashboard:
 
 
 if __name__ == "__main__":
+    import os
+
+    COOKIE_FILE_PATH = 'cookies.json'
+
 
     def get_cookies():
-        global the_cookies
-        the_cookies = _parse_cookies(config.cookie_string)
-        return the_cookies
+        if not os.path.exists(COOKIE_FILE_PATH):
+            print('getting cookies')
+            the_cookies = _parse_cookies(config.cookie_string)
+            return the_cookies
+        else:
+            return json.load(open(COOKIE_FILE_PATH))
 
 
-    def save_cookies(cookies):
-        global the_cookies
-        the_cookies.update(cookies)
-        persist_cookies = getattr(config, "save_cookies", None)
-        if callable(persist_cookies):
-            persist_cookies(dict(the_cookies))
+    def save_cookies(new_cookies):
+        print('saveing cookies', new_cookies.keys())
+        the_cookies = get_cookies()
+        the_cookies.update(new_cookies)
+        json.dump(the_cookies, open(COOKIE_FILE_PATH, 'w'), indent=2)
 
 
     pd = ParentDashboard(
         get_cookies=get_cookies,
         save_cookies=save_cookies,
         debug=True,
+        username=config.AMAZON_USERNAME,
+        password=config.AMAZON_PASSWORD,
     )
 
     all_chidren = pd.get_children()

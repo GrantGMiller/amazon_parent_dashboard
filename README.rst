@@ -20,13 +20,12 @@ The client currently supports:
 * Adding bonus time for a child.
 * Pausing and resuming a child's devices.
 
-Authentication requires you to copy cookies from an already authenticated Amazon session. This
-module does not implement an OAuth flow or guarantee automatic renewal of an
-expired session. When a CSRF token is missing, the client tries to obtain one
-from the dashboard automatically. If Amazon rejects a request with HTTP 401 or
-403, it refreshes the token and retries once only when it receives a different
-token. If Amazon returns the signed-out page, the login cookies must be
-refreshed from the browser; a CSRF token cannot renew an expired login.
+Authentication can use cookies from an already authenticated Amazon session
+or username/password credentials. When credentials are provided and cookies
+are missing or expired, the client opens a visible Chromium browser, fills in
+the login form, and waits for Amazon to return to the Parent Dashboard. Complete
+any MFA or CAPTCHA challenge in that browser window. Amazon may change its
+login flow or block automated sign-in.
 
 Requirements/Dependencies
 -------------------------
@@ -34,6 +33,7 @@ Requirements/Dependencies
 * Python 3.8 or newer.
 * ``requests``
 * ``pytz``
+* Optional browser login: ``playwright`` and Chromium (see Authentication).
 
 
 Authentication
@@ -77,7 +77,25 @@ constructing the client::
     dashboard = ParentDashboard(
         get_cookies=get_cookies,
         save_cookies=save_cookies,
+        csrf_token="YOUR_X_AMZN_CSRF_VALUE",
     )
+
+To let the client sign in when cookies are unavailable or expired, install the
+optional browser dependency and its Chromium browser::
+
+    pip install "amazon-parent-dashboard[browser]"
+    playwright install chromium
+
+Then pass credentials to the constructor::
+
+    dashboard = ParentDashboard(
+        username="your-amazon-email",
+        password="your-amazon-password",
+    )
+
+The login browser is visible so you can complete MFA or CAPTCHA. The client
+does not save your username or password. To persist refreshed login cookies,
+provide a ``save_cookies`` callback as described above.
 
 **Keep cookies secret.** Treat them like passwords: do not
 commit them to source control, include them in bug reports, or print them in
@@ -149,18 +167,30 @@ for your household.
 Constructor reference
 ---------------------
 
-``ParentDashboard(get_cookies, save_cookies, time_zone="America/New_York",
-debug=False)``
+``ParentDashboard(get_cookies=None, save_cookies=None,
+time_zone="America/New_York", debug=False, csrf_token=None, username=None,
+password=None)``
 
 ``get_cookies``
-    Required callback returning a cookie dictionary, JSON string, or
+    Optional callback returning a cookie dictionary, JSON string, or
     semicolon-separated cookie-header string.
 
 ``save_cookies``
-    Required callback for persisting cookies received from successful requests.
+    Optional callback for persisting cookies received from successful requests.
 
 ``time_zone``
     IANA time-zone string used for bonus-time requests and weekday selection.
+
+``csrf_token``
+    Optional ``x-amzn-csrf`` request-header value copied from an authenticated
+    browser session. When omitted, the client tries to read
+    ``ft-panda-csrf-token`` from cookies or refresh it from the dashboard.
+
+``username`` and ``password``
+    Optional Amazon credentials. Provide both to allow a visible browser-based
+    login when cookies are missing, expired, or rejected. Install the
+    ``browser`` extra and Chromium first. MFA or CAPTCHA must be completed
+    manually in the browser window.
 
 
 Public methods
@@ -256,8 +286,8 @@ Run the script using a scheduler such as ``systemd`` or cron. In production:
   accidentally award the same bonus more than once.
 * Test with a small, controlled bonus and verify the result in the Parent
   Dashboard before enabling automatic awards.
-* Do not assume that a browser session will remain valid indefinitely. This
-  client does not implement supported OAuth refresh-token handling.
+* Do not assume that a browser session will remain valid indefinitely. Amazon
+  may require manual MFA or CAPTCHA during browser-based reauthentication.
 
 Example error handling::
 
@@ -274,15 +304,17 @@ Example error handling::
 Troubleshooting
 ---------------
 
-**``AuthError: No cookies``**
+**``AuthError: No cookies or Amazon username/password``**
 
-Pass ``cookies=...`` or set ``AMAZON_PARENTS_COOKIES``.
+Provide valid cookies or both ``username`` and ``password``. Browser login
+requires ``pip install "amazon-parent-dashboard[browser]"`` followed by
+``playwright install chromium``.
 
 **Redirected to sign-in / invalid cookies**
 
-The session may have expired or been revoked. Obtain a fresh authenticated
-session and update the configured cookies. The client cannot guarantee
-automatic reauthentication.
+The session may have expired or been revoked. If credentials are configured,
+the client attempts browser-based reauthentication; otherwise obtain a fresh
+authenticated session and update the configured cookies.
 
 **HTTP 401 or 403**
 
